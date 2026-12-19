@@ -34,7 +34,9 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.errors import (
     ActionUnavailable,
+    RateLimited,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 
 from music_assistant.controllers.cache import use_cache
@@ -64,6 +66,7 @@ class ConfigKeys:
 ACTION_TRIGGER_SCAN = "trigger_scan_missing_artist_metadata"
 ACTION_TRIGGER_SCAN_ALL = "trigger_scan_all_artist_metadata"
 ACTION_TRIGGER_SCAN_ALL_TRACKS = "trigger_scan_all_track_metadata"
+ACTION_FILL_ARTIST_IMAGES = "trigger_fill_missing_artist_images"
 
 # 后台任务统一提示文案（所有按钮复用）
 TASK_STARTED_HINT = "正在后台运行（设置▶︎系统▶︎后台任务）可查看进度"
@@ -74,12 +77,18 @@ SCAN_TASK_ID = "metadata_missing_artist_metadata_scan_v2"
 SCAN_ALL_TASK_ID = "netease_metadata_scan_all_artists_v2"
 # 插件自定义的"扫描全部歌曲元数据"任务 ID
 SCAN_ALL_TRACKS_TASK_ID = "netease_metadata_scan_all_tracks_v2"
+# 插件自定义的"补齐缺失艺术家封面"任务 ID
+FILL_IMAGES_TASK_ID = "netease_metadata_fill_artist_images_v2"
 
 import re
 SOUNDTRACK_SUFFIX_PATTERN = re.compile(r'\s*(电视原声带|电影原声带|原声大碟|OST|Original Soundtrack)\s*', re.IGNORECASE)
 COMMON_SUFFIX_PATTERN = re.compile(r'\s*\([^)]*\)|\s*\[[^]]*\]|\s*-\s*.*$')
 
 ARTIST_NAME_SEPARATORS = ['/', '\\', '|', ',', '；', ';', '+']
+# 歌手名同名比较时去掉的噪声字符(空白/标点/括号),仅用于判断"是不是同一个名字"
+ARTIST_NAME_NOISE_PATTERN = re.compile(
+    r"""[\s\-_'’·.,&()（）\[\]【】《》「」"“”!！?？:：/\\|;；+]+"""
+)
 CACHE_TTL = 86400 * 7
 # 实测 NCP Enhanced v4.40.1 + 网易云 API 阈值：
 #   2 req/s 串行 20 次稳如狗；30 并发瞬时 10 个后开始 405 限流
@@ -87,8 +96,26 @@ CACHE_TTL = 86400 * 7
 # 因此插件侧保守用 2 req/s，宁可慢不可触发限流
 API_RATE_LIMIT = 2
 API_RATE_PERIOD = 1
+# 补图任务更保守:实测 0.6s 间隔(约 1.7 req/s)连续 20 个后触发 405,而 3s 间隔稳定 200。
+# 这里按 1.5s/次(0.67 req/s)走,并给 405 留整批冷却时间。
+FILL_IMAGES_INTERVAL = 1.5
+# 405 冷却:实测为 IP 维度(60-90s),给足 90s
+FILL_IMAGES_COOLDOWN = 90
+# 一次任务里最多容忍几轮 405 冷却,超过就结束本次(已补的已落库)
+FILL_IMAGES_MAX_COOLDOWNS = 3
 ALBUM_IMAGE_PARAM = "?param=500y500"
 EMPTY_RESULT_MARKER = {"_empty_result": True}  # 标记"API 通了但无结果"，区别于 API 失败返回的 None
+
+# 网易云的"占位头像"：这些文件并不是某位歌手的真实照片，而是网易在没有图片时
+# 统一返回的通用图形。若把它们当封面写进库，就会出现"不同歌手拿到同一张图"。
+#   - 18686200114669622.jpg：artist/detail 的 avatar 字段占位图
+#   - 5639395138885805.jpg ：artist 的 cover / picUrl 字段占位图
+#   - 109951165631025957.jpg：历史版本 DEFAULT_ARTIST_AVATAR_URL
+PLACEHOLDER_IMAGE_IDS = (
+    "18686200114669622",
+    "5639395138885805",
+    "109951165631025957",
+)
 
 @dataclass
 class CloudMusicArtistDetail(DataClassDictMixin):
@@ -173,6 +200,28 @@ def normalize_image_url(pic_url: str | None) -> str | None:
     if any(host == s or host.endswith("." + s) for s in _HTTPS_IMAGE_HOST_SUFFIXES):
         return "https://" + rest
     return pic_url
+
+
+def is_placeholder_image(path: str | None) -> bool:
+    """判断图片 URL 是不是网易云的通用占位头像。
+
+    真实封面各自有独立文件名；命中占位图说明这位歌手在网易云其实没有照片，
+    此时宁可不写，也不要把同一张通用图形挂到多个歌手名下。
+    """
+    if not path:
+        return False
+    for placeholder_id in PLACEHOLDER_IMAGE_IDS:
+        if placeholder_id in path:
+            return True
+    return False
+
+
+def pick_real_image_url(*candidates: str | None) -> str | None:
+    """按顺序取第一个可用的真实封面 URL，跳过空值和占位图。"""
+    for candidate in candidates:
+        if candidate and not is_placeholder_image(candidate):
+            return candidate
+    return None
 
 
 def _upgrade_stored_images(item: Any) -> bool:
@@ -302,6 +351,16 @@ class CloudMusicMetadataProvider(MetadataProvider):
                 description="强制刷新全部歌曲的元数据（含歌词/封面，逐个重新获取）",
                 action=ACTION_TRIGGER_SCAN_ALL_TRACKS,
             ),
+            ConfigEntry(
+                key=ACTION_FILL_ARTIST_IMAGES,
+                type=ConfigEntryType.ACTION,
+                label="补齐缺失的艺术家封面",
+                description=(
+                    "只给仍然没有封面的艺术家从网易云补一张图；已有封面（含豆瓣/其他源）一律不动。"
+                    "不依赖 MusicBrainz ID，可绕过 MA “无 MBID 不调用在线元数据提供器”的限制。"
+                ),
+                action=ACTION_FILL_ARTIST_IMAGES,
+            ),
         )
 
     async def handle_config_action(
@@ -344,6 +403,14 @@ class CloudMusicMetadataProvider(MetadataProvider):
                 handler=self._scan_all_track_metadata,
             )
             return ConfigActionResult(message=TASK_STARTED_HINT)
+        if action == ACTION_FILL_ARTIST_IMAGES:
+            self.logger.debug("[云音乐元数据] 触发补齐缺失艺术家封面任务")
+            self.mass.tasks.run_background_task(
+                task_id=FILL_IMAGES_TASK_ID,
+                name="Fill missing artist images",
+                handler=self._fill_missing_artist_images,
+            )
+            return ConfigActionResult(message=TASK_STARTED_HINT)
         raise ActionUnavailable(f"未知动作: {action}")
 
     async def handle_async_init(self) -> None:
@@ -362,7 +429,7 @@ class CloudMusicMetadataProvider(MetadataProvider):
         if not self.api_url:
             self.logger.error("[云音乐元数据] API地址未配置，插件将无法正常工作")
         else:
-            self.logger.info("[云音乐元数据] v2.2 初始化完成（适配 MA 2.11.x；扫描时自愈 http 封面）")
+            self.logger.info("[云音乐元数据] v2.3 初始化完成（适配 MA 2.11.x；支持补齐缺失艺术家封面）")
 
     async def get_artist_metadata(self, artist: Artist) -> MediaItemMetadata | None:
         self.logger.debug("[网易云] get_artist_metadata 被调用: %s", artist.name)
@@ -374,18 +441,32 @@ class CloudMusicMetadataProvider(MetadataProvider):
             return None
         
         try:
+            # 用 cloudsearch 而不是 search:两者走不同上游,search 被路由级 405
+            # 封禁时 cloudsearch 通常仍可用;并且取 10 条便于按名字挑同名候选。
             search_data = await self._get_data(
-                endpoint="search",
+                endpoint="cloudsearch",
                 keywords=cleaned_artist_name,
                 type=100,
-                limit=1
+                limit=10
             )
-            
+
             if not search_data or search_data.get("_empty_result") or not search_data.get("result", {}).get("artists"):
                 self.logger.debug("[云音乐元数据] 艺术家匹配失败: %s (未找到相关结果)", cleaned_artist_name)
                 return None
-            
-            artist_search_data = CloudMusicArtist.from_dict(search_data["result"]["artists"][0])
+
+            # 只接受同名候选。旧版直接取 artists[0],会把 "Hawk Nelson" 的请求
+            # 匹配到网易已合并的 "Jonathan Steingard"(首条),于是两位歌手共用一张头像。
+            target_key = self._normalize_artist_key(cleaned_artist_name)
+            hit_raw = self._pick_same_name_artist(
+                search_data["result"]["artists"], cleaned_artist_name
+            )
+            if not hit_raw or not target_key:
+                self.logger.debug(
+                    "[云音乐元数据] 艺术家匹配失败: %s (无同名候选)", cleaned_artist_name
+                )
+                return None
+
+            artist_search_data = CloudMusicArtist.from_dict(hit_raw)
             
             detail_data = await self._get_data(
                 endpoint="artist/detail",
@@ -722,6 +803,230 @@ class CloudMusicMetadataProvider(MetadataProvider):
         )
         return None
 
+    async def _fill_missing_artist_images(self) -> None:
+        """给仍然没有封面的艺术家从网易云补一张图（只补不删）。
+
+        MA 的 enrichment 用 ``artist.mbid`` 作为在线元数据提供器的总开关，
+        没有 MBID 的艺术家（大量华语/小众歌手）连网易云都不会问。这里绕过该门禁：
+        自己查一次网易云，通过 ``replace_metadata(provider_images=...)`` 只替换
+        本插件自己的图片槽位，已有图片（豆瓣/其他源/本插件旧图）一律不动。
+
+        匹配规则只接受同名（忽略大小写/空格/标点）候选，不做模糊猜测，
+        避免重演"不同歌手拿到同一张头像"。
+        """
+        from music_assistant.controllers.tasks.context import (
+            report_current_task_failure,
+            update_current_task_progress_from_index,
+            update_current_task_progress_text,
+        )
+
+        update_current_task_progress_text("正在查询缺少封面的艺术家...")
+        artists_ctrl = self.mass.music.artists
+        all_artists: list[Artist] = await self._iter_all_library_items(
+            artists_ctrl, "艺术家", page_size=25
+        )
+
+        # 第一步：清理本插件早先误写入的占位头像（旧版把 detail.avatar 占位图当了封面）。
+        # 只动 self.instance_id 自己的图片槽位，其他提供器（豆瓣/音乐源等）的图一律不碰。
+        purged = 0
+        for artist in all_artists:
+            if not isinstance(artist, Artist):
+                continue
+            images = artist.metadata.images if artist.metadata else None
+            if not images:
+                continue
+            own = [img for img in images if img.provider == self.instance_id]
+            if not own or not any(is_placeholder_image(img.path) for img in own):
+                continue
+            try:
+                # 清掉本插件槽位里的占位图；仍有真实图时保留真实图
+                keep = [img for img in own if not is_placeholder_image(img.path)]
+                await artists_ctrl.replace_metadata(
+                    artist.item_id, None, {self.instance_id: keep}
+                )
+                purged += 1
+                self.logger.info(
+                    "[云音乐元数据] 已清除占位封面: %s（%s）", artist.name, artist.item_id
+                )
+            except Exception as err:
+                self.logger.warning("[云音乐元数据] 清除占位封面失败 %s: %s", artist.name, err)
+
+        missing = [
+            artist for artist in all_artists if not self._has_valid_artist_thumb(artist)
+        ]
+        if not missing:
+            update_current_task_progress_text(
+                f"没有缺少封面的艺术家（清理占位封面 {purged} 位）"
+            )
+            return None
+
+        total = len(missing)
+        update_current_task_progress_text(
+            f"共 {total} 位艺术家缺少封面（已清理占位封面 {purged} 位），开始从网易云补图..."
+        )
+        filled = 0
+        missed = 0
+        cool_downs = 0
+        aborted = False
+        for index, artist in enumerate(missing, 1):
+            try:
+                update_current_task_progress_from_index(
+                    index, total, f"补图 {index}/{total}: {artist.name}",
+                )
+                if isinstance(artist, ItemMapping):
+                    artist = await self._resolve_artist(artist, artists_ctrl)
+                # 被限流时冷却后重试同一位(而不是跳过),否则恰好把被挡的那位漏掉
+                image = None
+                while True:
+                    try:
+                        image = await self._fetch_artist_thumb(artist.name)
+                        cool_downs = 0  # 取通了就重置"连续限流"计数
+                        break
+                    except (RateLimited, RetriesExhausted) as err:
+                        cool_downs += 1
+                        if cool_downs > FILL_IMAGES_MAX_COOLDOWNS:
+                            aborted = True
+                            break
+                        wait = FILL_IMAGES_COOLDOWN
+                        self.logger.info(
+                            "[云音乐元数据] 网易云限流，暂停 %ss 后重试 %s（第 %s 次）: %s",
+                            wait, artist.name, cool_downs, err,
+                        )
+                        update_current_task_progress_text(
+                            f"网易云限流中，暂停 {wait} 秒后继续（第 {cool_downs} 次）"
+                        )
+                        await asyncio.sleep(wait)
+                if aborted:
+                    break
+                if not image:
+                    missed += 1
+                    self.logger.debug("[云音乐元数据] 补图未命中: %s", artist.name)
+                else:
+                    await self.mass.music.artists.replace_metadata(
+                        artist.item_id, None, {self.instance_id: [image]}
+                    )
+                    filled += 1
+                    self.logger.debug("[云音乐元数据] 补图成功: %s", artist.name)
+                # 无论是否命中都固定间隔,避免连发触发 405(实测 0.6s 间隔会累积触发)
+                await asyncio.sleep(FILL_IMAGES_INTERVAL)
+            except Exception as err:
+                report_current_task_failure(f"{artist.name}: {err}")
+                self.logger.warning("[云音乐元数据] 补图 %s 失败: %s", artist.name, err)
+        summary = f"补图完成：{total} 位缺封面，成功补上 {filled} 位，{missed} 位网易云无真实图"
+        if purged:
+            summary += f"（另清除占位封面 {purged} 位）"
+        if aborted:
+            summary += f"（被限流提前结束，已补 {filled} 位）"
+        update_current_task_progress_text(summary)
+        return None
+
+    def _has_valid_artist_thumb(self, artist: Any) -> bool:
+        """判断艺术家是否已经有可用封面（任一真实 THUMB 图都算有）。
+
+        网易云的通用占位头像不算"有封面"，否则早期被占位图污染的条目
+        会被永远跳过，界面也一直是那张通用图形。
+        """
+        images = artist.metadata.images if getattr(artist, "metadata", None) else None
+        if not images:
+            return False
+        return any(
+            img.path and img.type == ImageType.THUMB and not is_placeholder_image(img.path)
+            for img in images
+        )
+
+    @staticmethod
+    def _normalize_artist_key(name: str | None) -> str:
+        """归一化歌手名用于同名比较：小写、去掉空白与常见标点。
+
+        只用于"是否同一个名字"的判定，不做相似度猜测，所以去得越干净越好。
+        """
+        if not name:
+            return ""
+        return ARTIST_NAME_NOISE_PATTERN.sub("", name.lower().strip())
+
+    def _pick_same_name_artist(
+        self, candidates: list[dict[str, Any]], target_name: str
+    ) -> dict[str, Any] | None:
+        """从搜索候选里挑出与目标同名的那个。
+
+        网易常有多个同名歌手条目（如 "DJ ILHAM" 有 4 条），其中只有部分带真实
+        封面。优先返回自带真实封面的同名候选，避免随手取首条拿到空图，也绝不
+        退回名字不同的候选（那正是"不同歌手共用头像"的成因）。
+        """
+        target_key = self._normalize_artist_key(target_name)
+        if not target_key:
+            return None
+        same_name = [
+            cand
+            for cand in candidates
+            if self._normalize_artist_key(cand.get("name")) == target_key
+        ]
+        if not same_name:
+            return None
+        for cand in same_name:
+            pic = cand.get("picUrl")
+            # 空 picUrl 不算"有图"（is_placeholder_image(None) 为 False，必须单独判空）
+            if pic and not is_placeholder_image(pic):
+                return cand
+        return same_name[0]
+
+    async def _fetch_artist_thumb(self, artist_name: str) -> MediaItemImage | None:
+        """按歌手名从网易云取一张封面，只接受同名候选。
+
+        先取 ``cloudsearch``（它走的上游与 ``search`` 不同：``search`` 被
+        路由级 405 封禁时 ``cloudsearch`` 通常仍可用），只有详情接口的
+        ``avatar``/``cover`` 能补上直接搜索里 picUrl 为空的情况。
+        """
+        if not self.enable_images:
+            return None
+        # 多艺术家名(如 "黄绮珊/希林娜依高")被 clean_artist_name 拆成第一位后,
+        # 用第一位的结果补图会张冠李戴;这种情况直接放弃,交给官网/人工
+        if any(sep in (artist_name or "") for sep in ARTIST_NAME_SEPARATORS):
+            self.logger.debug("[云音乐元数据] 补图跳过组合名艺术家: %s", artist_name)
+            return None
+        cleaned_name = clean_artist_name(artist_name)
+        if not cleaned_name:
+            return None
+
+        search_data = await self._get_data(
+            endpoint="cloudsearch", keywords=cleaned_name, type=100, limit=10
+        )
+        if not search_data or search_data.get("_empty_result"):
+            return None
+        candidates = (search_data.get("result") or {}).get("artists") or []
+        target_key = self._normalize_artist_key(cleaned_name)
+        if not target_key:
+            return None
+
+        hit = self._pick_same_name_artist(candidates, cleaned_name)
+        if hit is None:
+            return None
+
+        pic_url = pick_real_image_url(hit.get("picUrl"))
+        # 直接搜索结果 picUrl 为空时,详情接口的 avatar/cover 往往仍有图;
+        # 但这两个字段在"该歌手无照片"时会返回通用占位图,必须过滤掉。
+        if not pic_url and hit.get("id") is not None:
+            detail_data = await self._get_data(endpoint="artist/detail", id=hit.get("id"))
+            if detail_data and detail_data.get("code") == 200:
+                detail_artist = (detail_data.get("data") or {}).get("artist") or {}
+                pic_url = pick_real_image_url(
+                    detail_artist.get("avatar"),
+                    detail_artist.get("picUrl"),
+                    detail_artist.get("cover"),
+                )
+        if not pic_url:
+            self.logger.debug("[云音乐元数据] 补图跳过(仅有占位图): %s", artist_name)
+            return None
+        pic_url = normalize_image_url(pic_url)
+        if not pic_url:
+            return None
+        return MediaItemImage(
+            type=ImageType.THUMB,
+            path=pic_url,
+            provider=self.instance_id,
+            remotely_accessible=True,
+        )
+
     async def _scan_all_track_metadata(self) -> None:
         """强制刷新全部歌曲元数据（含歌词/封面，逐个重新获取）。
 
@@ -815,9 +1120,16 @@ class CloudMusicMetadataProvider(MetadataProvider):
         if self.enable_images:
             metadata.images = UniqueList()
             if use_detail:
-                pic_url = artist_detail.avatar or artist_detail.picUrl or artist_search.picUrl or artist_detail.cover
+                # 顺序按可信度排:搜索结果的 picUrl 是真实封面;detail 的 avatar
+                # 在无照片时会给通用占位图,所以放在后面且逐项过滤占位图。
+                pic_url = pick_real_image_url(
+                    artist_search.picUrl,
+                    artist_detail.picUrl,
+                    artist_detail.avatar,
+                    artist_detail.cover,
+                )
             else:
-                pic_url = artist_search.picUrl
+                pic_url = pick_real_image_url(artist_search.picUrl)
             if pic_url:
                 metadata.images.append(
                     MediaItemImage(type=ImageType.THUMB, path=normalize_image_url(pic_url), provider=self.instance_id, remotely_accessible=True)

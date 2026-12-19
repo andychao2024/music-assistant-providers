@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import datetime
 import hashlib
 import json
 import logging
@@ -13,6 +14,7 @@ import secrets
 import time
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
+from urllib.parse import urlencode
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -87,24 +89,6 @@ _HTTPS_IMAGE_HOST_SUFFIXES = (
     "mimgname.com",  # mg
 )
 
-# Kuwo's CDN quirk (verified 2026-10-23). lxserver hands back two different
-# hosts for the same playlist covers: img*.kuwo.cn and img1.kwcdn.kuwo.cn.
-# Both serve identical bytes over http, but only img*.kuwo.cn answers correctly
-# on 443: img1.kwcdn.kuwo.cn sits on a shared Tencent CDN vhost whose
-# certificate is *.cdn.myqcloud.com (hostname mismatch -> the imageproxy's
-# strict TLS fails) and every request that does get through TLS comes back
-# "514 Frequency Capped" with a zero-length body.
-#
-# That host is caught by the "kuwo.cn" suffix above, so the plain http URL
-# lxserver returned was upgraded to a scheme the host cannot serve: MA could
-# not fetch the source, its imageproxy answered 404 and the WebUI rendered
-# those kuwo playlists without a cover. Rewrite the host to the kuwo origin,
-# which is a genuine superset: same bytes, valid certificate, https capable,
-# and http:// is upgraded exactly like every other host on the allow list.
-# --------------------------------------------------------------------------- #
-_KUWO_CDN_HOST_MARKER = ".kwcdn.kuwo.cn"
-_KUWO_ORIGIN_SUFFIX = ".kuwo.cn"
-
 
 def _normalize_image_url(url: str | None) -> str | None:
     """Upgrade cover URLs to https for CDNs known to serve both schemes.
@@ -113,29 +97,12 @@ def _normalize_image_url(url: str | None) -> str | None:
     never renders there. Hosts not on the allow list keep their original
     scheme — upgrading a host without https would trade a broken image on
     iOS for a broken image everywhere.
-
-    The kuwo CDN alias is handled first: it cannot serve covers over https
-    (see _KUWO_CDN_HOST_MARKER), and lxserver hands it out with a plain http
-    scheme, so a naive scheme upgrade leaves MA with an unfetchable cover.
-    Rewriting it to the kuwo origin fixes both a fresh http:// URL from the
-    server and an https:// one already stored in the MA recommendation cache.
     """
-    if not url:
+    if not url or not url.startswith("http://"):
         return url
-    stripped = url.strip()
-    if not stripped.startswith(("http://", "https://")):
-        return url
-    scheme, _, rest = stripped.partition("://")
-    authority, sep, remainder = rest.partition("/")
-    host = authority.split(":", 1)[0].lower()
-    # kuwo's CDN alias: same content on its origin, which does serve https
-    if host.endswith(_KUWO_CDN_HOST_MARKER):
-        origin = host[: -len(_KUWO_CDN_HOST_MARKER)] + _KUWO_ORIGIN_SUFFIX
-        path = f"/{remainder}" if sep else ""
-        return f"https://{origin}{path}"
-    if scheme.lower() == "http" and any(
-        host == s or host.endswith("." + s) for s in _HTTPS_IMAGE_HOST_SUFFIXES
-    ):
+    rest = url[len("http://") :]
+    host = rest.split("/", 1)[0].split(":", 1)[0].lower()
+    if any(host == s or host.endswith("." + s) for s in _HTTPS_IMAGE_HOST_SUFFIXES):
         return "https://" + rest
     return url
 
@@ -148,22 +115,72 @@ def _ensure_square_image_url(url: str, size: int = 500) -> str:
     return f"{url}{separator}param={size}y{size}"
 
 
+# Some image hosts cannot be upgraded to https: their certificate does not
+# match the hostname, so an https request fails the TLS hostname check while the
+# plain http endpoint works. For these we keep the original http URL and let MA
+# proxy it (see _make_cover_image), since the https Web UI would otherwise block
+# the cleartext image.
+_TLS_BROKEN_IMAGE_HOST_SUFFIXES = (
+    "kwcdn.kuwo.cn",  # kw (Kuwo CDN; cert is valid for *.kuwo.cn, not kwcdn)
+)
+
+
+def _is_subsonic_cover_url(url: str) -> bool:
+    """True if the URL points at lxserver's Subsonic getCoverArt endpoint.
+
+    Such URLs point at the (typically internal, plain-http) lxserver, so they
+    must be proxied through MA rather than handed to the browser as a direct
+    remote URL: the web UI is served over https, where an http image is blocked
+    as mixed content, and iOS blocks cleartext images outright.
+    """
+    return "/getCoverArt.view" in url or "/getCoverArt" in url
+
+
+def _host_matches(url: str, suffixes: tuple[str, ...]) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    host = url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
+    return any(host == s or host.endswith("." + s) for s in suffixes)
+
+
+def _needs_image_proxy(url: str) -> bool:
+    """True when the browser must not fetch this image directly.
+
+    That is the case for lxserver's Subsonic getCoverArt URLs (internal http)
+    and for hosts left on plain http because their https certificate is broken:
+    an https page (the MA Web UI, iOS) blocks a direct cleartext request, so MA
+    has to fetch the bytes server-side via its imageproxy.
+    """
+    if _is_subsonic_cover_url(url):
+        return True
+    return url.startswith("http://") and _host_matches(url, _TLS_BROKEN_IMAGE_HOST_SUFFIXES)
+
+
 def _make_cover_image(
     url: str | None, provider_instance: str, *, force_square: bool = False
 ) -> MediaItemImage | None:
     """Build a THUMB MediaItemImage from a raw source cover URL."""
     if not url or not isinstance(url, str):
         return None
-    normalized = _normalize_image_url(url.strip())
+    raw = url.strip()
+    # Keep http for hosts whose https certificate is broken (upgrading would
+    # fail the TLS check); everything else upgrades for iOS/mixed-content safety.
+    if _host_matches(raw, _TLS_BROKEN_IMAGE_HOST_SUFFIXES):
+        normalized = raw
+    else:
+        normalized = _normalize_image_url(raw)
     if not normalized or not normalized.startswith(("http://", "https://")):
         return None
     if force_square and "music.126.net" in normalized:
         normalized = _ensure_square_image_url(normalized)
+    # A direct remote URL is handed to the browser; a Subsonic getCoverArt URL or
+    # a broken-cert http host is instead proxied through MA's imageproxy (MA
+    # fetches the bytes server-side, clients get a stable same-origin proxy id).
     return MediaItemImage(
         type=ImageType.THUMB,
         path=normalized,
         provider=provider_instance,
-        remotely_accessible=True,
+        remotely_accessible=not _needs_image_proxy(normalized),
     )
 
 
@@ -182,7 +199,10 @@ def _upgrade_stored_cover_images(item: Track | Playlist) -> bool:
     new_images: UniqueList[MediaItemImage] = UniqueList()
     for img in images:
         if isinstance(img.path, str):
-            new_path = _normalize_image_url(img.path)
+            if _host_matches(img.path, _TLS_BROKEN_IMAGE_HOST_SUFFIXES):
+                new_path = img.path
+            else:
+                new_path = _normalize_image_url(img.path)
             if new_path != img.path:
                 new_images.append(replace(img, path=new_path))
                 upgraded = True
@@ -245,8 +265,20 @@ SUBSONIC_SALT_BYTES = 8
 # Cache category. This MA release has no CACHE_CATEGORY_RECOMMENDATIONS, so
 # pick an unused id above the ones taken by the metadata side.
 CACHE_CATEGORY_RECOMMENDATIONS = 103
+# Persistent, DB-backed item metadata (resolved real platform id, name, cover,
+# description and release date) keyed by provider item id. The in-memory
+# _artist_cache/_album_cache are wiped on every MA restart, so items opened
+# directly (from a library link or a bookmark such as
+# .../#/artists/lxmusic--x/kw:<hash>) lost their real id and could not be
+# enriched (cover, bio, release date). Persisting the resolved metadata lets
+# get_album/get_artist/get_artist_albums recover the real id after a restart.
+CACHE_CATEGORY_METADATA = 105
+_METADATA_CACHE_TTL = 30 * 24 * 60 * 60  # 30 days
 # Bump when the cached shape changes so stale entries are dropped.
-_RECO_CACHE_VERSION = "v3"
+# v4: the Subsonic fallback now resolves cover URLs and board lookups no
+# longer cache a failed (None) result, so rows cached by older versions can
+# be stuck without artwork; versioning them out forces a clean refetch.
+_RECO_CACHE_VERSION = "v4"
 
 # Cache TTLs per recommendation slot. Daily rows are shuffled per calendar
 # day, so their TTL is generous to stay stable within a day.
@@ -254,6 +286,20 @@ _RECO_TTL_DAILY = 6 * 60 * 60
 _RECO_TTL_NEWSONG = 30 * 60
 _RECO_TTL_PLAYLISTS = 60 * 60
 _RECO_TTL_RADIO = 5 * 60
+
+# A board-name -> bangid lookup that failed (e.g. lxserver was restarting) is
+# only remembered for this long before it is retried, so a transient outage
+# cannot permanently pin a board to "missing".
+_BOARD_ID_NEGATIVE_TTL = 5 * 60
+
+# Concurrency cap for the per-name artist portrait lookups issued in one search,
+# so a broad query (e.g. 民谣) fills its cards without flooding lxserver.
+_ARTIST_PIC_FILL_CONCURRENCY = 8
+
+# Album release-date lookups hit albumSongs, which some sources (migu/kuwo)
+# rate-cap under a concurrent burst, so they are fetched at a lower concurrency
+# and retried once before giving up.
+_ALBUM_DATE_CONCURRENCY = 4
 
 # Recommendation item ids, also used as cache key prefixes.
 RECO_DAILY = "daily_songs"
@@ -530,9 +576,13 @@ class LxMusicProvider(MusicProvider):
         self._virtual_meta: dict[str, dict[str, Any]] = {}
         # Square playlists per tag, keeps the total playlist count sane.
         self._LEADERBOARD_TOPN: int = 5
-        # Board name -> bangid. Ids are handed out by the server and rarely
-        # change, so one lookup per process is enough.
-        self._board_id_cache: dict[str, str | None] = {}
+        # Board name -> (bangid, resolved_at). Ids are handed out by the server
+        # and rarely change, so one lookup per process is enough. A failed
+        # lookup (bangid None) is only remembered briefly: the server may be
+        # restarting (lxserver briefly 401s/500s on every endpoint) and a
+        # permanently cached None would pin every recommendation to the
+        # artwork-less Subsonic fallback until MA itself restarts.
+        self._board_id_cache: dict[str, tuple[str | None, float]] = {}
         # Radio rotates on time buckets: bucket = now / interval. Within one
         # bucket the pool and shuffle order are stable, across buckets they change.
         # Only the last bucket number is kept, for logging.
@@ -804,8 +854,13 @@ class LxMusicProvider(MusicProvider):
         use_auth: bool = True,
         timeout: float | None = None,
         extra_headers: dict[str, str] | None = None,
+        as_json: bool = True,
     ) -> Any:
-        """Perform an HTTP request against the LX Music server."""
+        """Perform an HTTP request against the LX Music server.
+
+        ``as_json=False`` returns the raw response body, used for binary
+        endpoints such as Subsonic getCoverArt.
+        """
         headers: dict[str, str] = {}
         if use_auth and self._token:
             headers["x-user-token"] = self._token
@@ -829,11 +884,13 @@ class LxMusicProvider(MusicProvider):
                 async with session.request(
                     method, url, json=data, params=params, headers=headers
                 ) as resp2:
-                    return await self._handle_response(resp2)
-            return await self._handle_response(resp)
+                    return await self._handle_response(resp2, as_json=as_json)
+            return await self._handle_response(resp, as_json=as_json)
 
     @staticmethod
-    async def _handle_response(resp: aiohttp.ClientResponse) -> Any:
+    async def _handle_response(
+        resp: aiohttp.ClientResponse, *, as_json: bool = True
+    ) -> Any:
         """Read a response, raising with the body included on a non-2xx status."""
         if resp.status >= 400:
             body = ""
@@ -845,6 +902,8 @@ class LxMusicProvider(MusicProvider):
                 f"HTTP request failed {resp.status} {resp.reason}, "
                 f"body: {body[:500]}"
             )
+        if not as_json:
+            return await resp.read()
         return await resp.json()
 
     async def _login(self) -> None:
@@ -901,6 +960,195 @@ class LxMusicProvider(MusicProvider):
             return []
         return self._normalize_list(result)
 
+    async def _search_singers(
+        self, source: str, keyword: str, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Search artists (singers) for one source.
+
+        The plain song search only carries artist *names*, so the artist cards
+        built from it have no portraits and no real artist id. lxserver also
+        exposes a dedicated singer search (`type=singer`) that returns the real
+        platform singer id plus a `picUrl` portrait for every source. Prefer it
+        when populating artist results.
+        """
+        try:
+            result = await self._request(
+                "GET",
+                "/api/music/search",
+                params={
+                    "source": source,
+                    "type": "singer",
+                    "name": keyword,
+                    "page": 1,
+                    "limit": limit,
+                },
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("LX singer search %s failed: %s", source, err)
+            return []
+        return self._normalize_list(result)
+
+    async def _lookup_artist_pic(
+        self, source: str, name: str
+    ) -> tuple[str | None, str | None]:
+        """Resolve one artist's portrait + real id by exact name.
+
+        A fuzzy query (e.g. 民谣) surfaces artists from *song* results — 鹿先森乐队,
+        马頔 … — that a singer search on the query itself never matches, so those
+        cards end up with no portrait. Searching the singer index for the exact
+        artist name finds the real singer id and ``picUrl``. The song's own
+        source is tried first; a few others are then tried because a name can be
+        missing from one platform's singer index but present on another's.
+        """
+        if not name:
+            return None, None
+        sources = [source] + [s for s in self._search_sources if s != source]
+        for src in sources:
+            try:
+                result = await self._request(
+                    "GET",
+                    "/api/music/search",
+                    params={
+                        "source": src,
+                        "type": "singer",
+                        "name": name,
+                        "page": 1,
+                        "limit": 5,
+                    },
+                )
+            except Exception as err:  # noqa: BLE001
+                LOGGER.debug("LX singer lookup %s/%s failed: %s", src, name, err)
+                continue
+            hits = self._normalize_list(result)
+            target = name.strip()
+            exact = [
+                h for h in hits
+                if isinstance(h, dict) and str(h.get("name") or "").strip() == target
+            ]
+            for h in exact + [h for h in hits if isinstance(h, dict) and h not in exact]:
+                pic = self._artist_pic_of(h)
+                if pic:
+                    rid = h.get("id") or h.get("mid")
+                    return pic, (str(rid) if rid else None)
+        return None, None
+
+    async def _fill_artist_pics(
+        self, hits: list[tuple[str, str, str | None, str | None]]
+    ) -> list[tuple[str, str, str | None, str | None]]:
+        """Attach portraits to artist hits that a name-only song search left bare.
+
+        Only hits lacking a portrait are looked up, concurrently but capped by
+        ``_ARTIST_PIC_FILL_CONCURRENCY`` so a broad fuzzy query still fills its
+        cards without one unbounded burst of requests.
+        """
+        pending = [(i, h) for i, h in enumerate(hits) if not h[3]]
+        if not pending:
+            return hits
+        sem = asyncio.Semaphore(_ARTIST_PIC_FILL_CONCURRENCY)
+
+        async def _one(source: str, name: str):
+            async with sem:
+                return await self._lookup_artist_pic(source, name)
+
+        results = await asyncio.gather(
+            *(_one(source, name) for _, (source, name, _r, _p) in pending),
+            return_exceptions=True,
+        )
+        for (idx, (source, name, real_id, _pic)), res in zip(pending, results):
+            if isinstance(res, Exception):
+                continue
+            pic, found_id = res
+            if pic:
+                hits[idx] = (source, name, real_id or found_id, pic)
+        return hits
+
+    async def _fetch_artist_detail(
+        self, source: str, real_id: str
+    ) -> dict[str, Any] | None:
+        """Fetch an artist's detail (avatar + bio) from lxserver artistDetail."""
+        if not real_id:
+            return None
+        try:
+            result = await self._request(
+                "GET",
+                "/api/music/artistDetail",
+                params={"source": source, "id": real_id},
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("artistDetail %s/%s failed: %s", source, real_id, err)
+            return None
+        if isinstance(result, dict):
+            data = result.get("data")
+            return data if isinstance(data, dict) else result
+        return None
+
+    async def _album_publish_date_by_id(
+        self, source: str, real_id: str | None
+    ) -> datetime.datetime | None:
+        """Resolve an album's release date from albumSongs when the listing lacked it.
+
+        Song-search rows carry a cover but no publish date, so album search
+        results fall back to albumSongs (whose album-level ``publishTime`` is
+        populated for every source). Cheap and bounded by the caller.
+        """
+        if not real_id:
+            return None
+        for attempt in range(2):
+            try:
+                detail = await self._request(
+                    "GET",
+                    "/api/music/albumSongs",
+                    params={"source": source, "id": real_id, "page": 1, "limit": 1},
+                )
+            except Exception as err:  # noqa: BLE001
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                LOGGER.debug("albumSongs date %s/%s failed: %s", source, real_id, err)
+                return None
+            if isinstance(detail, dict):
+                pub = self._album_publish_date(detail)
+                if pub:
+                    return pub
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                return None
+        return None
+
+    async def _fill_album_dates(
+        self, albums: list[Album], raw_dates: list[datetime.datetime | None]
+    ) -> None:
+        """Backfill missing release dates on already-registered albums in place.
+
+        ``albums[i]`` corresponds to ``raw_dates[i]``; only albums without a
+        release date are looked up, concurrently but capped, and the enriched
+        value is written back both onto the Album and into the album cache.
+        """
+        pending = [
+            (i, alb)
+            for i, (alb, rd) in enumerate(zip(albums, raw_dates))
+            if rd is None and alb.metadata and alb.metadata.release_date is None
+        ]
+        if not pending:
+            return
+        sem = asyncio.Semaphore(_ALBUM_DATE_CONCURRENCY)
+
+        async def _one(alb: Album):
+            info = self._album_cache.get(alb.item_id) or {}
+            async with sem:
+                return await self._album_publish_date_by_id(info.get("source", ""), info.get("real_id"))
+
+        results = await asyncio.gather(*(_one(a) for _, a in pending), return_exceptions=True)
+        for (_, alb), res in zip(pending, results):
+            if isinstance(res, Exception) or not res:
+                continue
+            alb.metadata.release_date = res
+            alb.year = res.year
+            cached = self._album_cache.get(alb.item_id)
+            if cached is not None:
+                cached["release_date"] = res
+
     @staticmethod
     def _normalize_list(result: Any) -> list[dict[str, Any]]:
         """Normalize the many response shapes lxserver returns into a plain list.
@@ -947,6 +1195,11 @@ class LxMusicProvider(MusicProvider):
         seen_tracks: set[str] = set()
         seen_artists: set[str] = set()
         seen_albums: set[str] = set()
+        album_raw_dates: list[datetime.datetime | None] = []
+        # Artists collected across sources: (source, name, real_id, pic_url).
+        # Gathered from the dedicated singer search so cards carry a portrait
+        # and a real platform id (see _search_singers).
+        artist_hits: list[tuple[str, str, str | None, str | None]] = []
         per_source = max(5, limit // max(1, len(self._search_sources)))
 
         for source in self._search_sources:
@@ -972,7 +1225,7 @@ class LxMusicProvider(MusicProvider):
                         rid = real_artist_id or self._artist_cache.get(aid, {}).get(
                             "real_id"
                         )
-                        results.artists.append(self._register_artist(source, artist_name, rid))
+                        artist_hits.append((source, artist_name, rid, None))
                 # albums: prefer the real album id so tracks can be fetched later
                 if want_album:
                     album_id = self._album_id(item)
@@ -984,13 +1237,74 @@ class LxMusicProvider(MusicProvider):
                     )
                     if aid not in seen_albums:
                         seen_albums.add(aid)
-                        results.albums.append(self._register_album(source, album_name, album_id))
+                        raw_date = self._album_publish_date(item)
+                        album_raw_dates.append(raw_date)
+                        results.albums.append(
+                            self._register_album(
+                                source,
+                                album_name,
+                                album_id,
+                                image_url=self._album_cover_of(item),
+                                release_date=raw_date,
+                            )
+                        )
             if (
                 (not want_track or len(results.tracks) >= limit)
-                and (not want_artist or len(results.artists) >= limit)
+                and (not want_artist or len(artist_hits) >= limit)
                 and (not want_album or len(results.albums) >= limit)
             ):
                 break
+
+        # Album search rows (from song results) carry a cover but no publish
+        # date; look the missing dates up via albumSongs, only for the albums
+        # that will be returned.
+        if want_album and results.albums:
+            keep = min(len(results.albums), limit)
+            await self._fill_album_dates(
+                results.albums[:keep], album_raw_dates[:keep]
+            )
+
+        # Artists via the dedicated singer search: the singer search yields the
+        # real platform id and a portrait, which the song search lacks. Songs are
+        # still a source of artist names; this enriches those matches, and also
+        # surfaces standalone artists (e.g. a searched singer with no song hit).
+        if want_artist:
+            for source in self._search_sources:
+                for hit in await self._search_singers(source, keyword, limit=per_source):
+                    hit_name = hit.get("name")
+                    if not hit_name:
+                        continue
+                    aid = self._artist_item_id(source, hit_name)
+                    real_id = hit.get("id") or hit.get("mid")
+                    real_id = str(real_id) if real_id else None
+                    pic = self._artist_pic_of(hit)
+                    if aid in seen_artists:
+                        # already seen from a song hit — upgrade it with id/pic
+                        for i, (s, n, r, p) in enumerate(artist_hits):
+                            if s == source and n == hit_name:
+                                artist_hits[i] = (
+                                    s,
+                                    n,
+                                    r or real_id,
+                                    p or pic,
+                                )
+                                break
+                        continue
+                    seen_artists.add(aid)
+                    artist_hits.append((source, hit_name, real_id, pic))
+
+            # Song results contribute artist *names* with no portrait; a fuzzy
+            # query (民谣) surfaces many such names the singer search on the query
+            # itself never returns. Backfill their portraits by exact-name lookup,
+            # only for the hits that will actually be returned.
+            artist_hits = await self._fill_artist_pics(artist_hits[:limit])
+
+            for source, artist_name, real_id, pic_url in artist_hits[:limit]:
+                results.artists.append(
+                    self._register_artist(
+                        source, artist_name, real_id, image_url=pic_url
+                    )
+                )
 
         # Playlists: search square/discover lists first, then match the user's own lists by name
         if want_playlist:
@@ -1338,23 +1652,84 @@ class LxMusicProvider(MusicProvider):
         """Album metadata.
 
         The Album model in this MA version has no tracks field; tracks are
-        returned separately by get_album_tracks().
+        returned separately by get_album_tracks(). Cover/description come from
+        the cache when known and are otherwise looked up via albumSongs, whose
+        response carries the album-level ``img``/``picUrl``/``desc``.
         """
         info = self._album_cache.get(prov_album_id)
-        album_name = (
-            info["name"] if info else (self._split_id(prov_album_id)[1] or "Unknown Album")
-        )
-        return Album(
-            item_id=prov_album_id,
-            provider=self.instance_id,
-            name=album_name or "Unknown Album",
-            provider_mappings={
-                ProviderMapping(
-                    item_id=prov_album_id,
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
+        raw_source, raw_id_part = self._split_id(prov_album_id)
+        if not info:
+            # Album item ids are f"{source}:{realAlbumId}", so the id part is the
+            # real platform album id — even with an empty in-memory cache (e.g.
+            # the album opened straight from a link after an MA restart). A
+            # hash-style id (an album that never had a real id) is kept as None.
+            real_id = raw_id_part if raw_id_part.isdigit() else None
+            info = {"source": raw_source, "name": raw_id_part, "real_id": real_id}
+        source = info["source"]
+        # Fall back to metadata persisted across restarts when the in-memory
+        # cache has nothing useful (cold cache after a restart / direct link).
+        if (not info.get("real_id") or not info.get("name")) and self.mass:
+            persisted = await self._meta_cache_get(prov_album_id)
+            if persisted:
+                for key in ("name", "real_id", "image_url", "description", "release_date"):
+                    if persisted.get(key) and not info.get(key):
+                        info[key] = persisted[key]
+        album_name = info.get("name") or "Unknown Album"
+        real_id = info.get("real_id")
+        image_url = info.get("image_url")
+        description = info.get("description")
+        release_date = info.get("release_date")
+        if real_id and (not image_url or not description or not release_date):
+            try:
+                detail = await self._request(
+                    "GET",
+                    "/api/music/albumSongs",
+                    params={"source": source, "id": real_id, "page": 1, "limit": 1},
                 )
-            },
+            except Exception as err:  # noqa: BLE001
+                LOGGER.debug("albumSongs meta %s failed: %s", prov_album_id, err)
+                detail = None
+            if isinstance(detail, dict):
+                # albumSongs carries the album-level name too; use it when the
+                # cache only had the numeric id (cold-cache direct link).
+                detail_name = detail.get("name")
+                if detail_name and (
+                    album_name == "Unknown Album" or album_name == raw_id_part
+                ):
+                    album_name = detail_name
+                image_url = image_url or self._album_cover_of(detail)
+                description = description or (detail.get("desc") or None)
+                release_date = release_date or self._album_publish_date(detail)
+                cached = self._album_cache.setdefault(prov_album_id, {})
+                cached.setdefault("source", source)
+                cached["name"] = album_name
+                cached["real_id"] = real_id
+                if image_url:
+                    cached["image_url"] = image_url
+                if description:
+                    cached["description"] = description
+                if release_date:
+                    cached["release_date"] = release_date
+        # Persist the resolved metadata so the next cold start keeps the real id.
+        if real_id and self.mass:
+            await self._meta_cache_set(
+                prov_album_id,
+                {
+                    "name": album_name,
+                    "real_id": real_id,
+                    "image_url": image_url,
+                    "description": description,
+                    "release_date": release_date,
+                },
+            )
+        return self._make_album(
+            source,
+            real_id or album_name,
+            album_name,
+            prov_album_id,
+            image_url=image_url,
+            description=description,
+            release_date=release_date,
         )
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
@@ -1409,22 +1784,59 @@ class LxMusicProvider(MusicProvider):
         return out
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Artist metadata: cached name if known, else derived from the id."""
+        """Artist metadata.
+
+        Use whatever the cache already knows (real id, portrait, bio) and, when
+        the portrait or bio is still missing, look the artist up via lxserver
+        artistDetail so an artist opened directly (from library / a link) also
+        gets a portrait.
+        """
         info = self._artist_cache.get(prov_artist_id)
-        if info:
-            return self._make_artist(info["source"], info["name"], prov_artist_id)
-        source, name = self._split_id(prov_artist_id)
-        return Artist(
-            item_id=prov_artist_id,
-            provider=self.instance_id,
-            name=name,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=prov_artist_id,
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
-                )
-            },
+        raw_source, raw_name = self._split_id(prov_artist_id)
+        if not info:
+            info = {"source": raw_source, "name": raw_name, "real_id": None}
+        # Recover the real id/name/portrait persisted before the restart: an
+        # artist link carries only the hash id, so a cold in-memory cache cannot
+        # resolve the platform id or the display name on its own.
+        if (not info.get("real_id") or self._looks_like_id(info.get("name"))) and self.mass:
+            persisted = await self._meta_cache_get(prov_artist_id)
+            if persisted:
+                if self._looks_like_id(info.get("name")) and persisted.get("name"):
+                    info["name"] = persisted["name"]
+                for key in ("real_id", "image_url", "description"):
+                    if persisted.get(key) and not info.get(key):
+                        info[key] = persisted[key]
+        source = info["source"]
+        name = info["name"]
+        real_id = info.get("real_id")
+        image_url = info.get("image_url")
+        description = info.get("description")
+        if real_id and (not image_url or not description):
+            detail = await self._fetch_artist_detail(source, real_id)
+            if detail:
+                image_url = image_url or self._artist_pic_of(detail)
+                description = description or (detail.get("desc") or None)
+                # Persist the enrichment for later lookups.
+                cached = self._artist_cache.setdefault(prov_artist_id, {})
+                cached.setdefault("source", source)
+                cached["name"] = name
+                cached["real_id"] = real_id
+                if image_url:
+                    cached["image_url"] = image_url
+                if description:
+                    cached["description"] = description
+        if real_id and self.mass:
+            await self._meta_cache_set(
+                prov_artist_id,
+                {
+                    "name": name,
+                    "real_id": real_id,
+                    "image_url": image_url,
+                    "description": description,
+                },
+            )
+        return self._make_artist(
+            source, name, prov_artist_id, image_url=image_url, description=description
         )
 
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
@@ -1617,12 +2029,16 @@ class LxMusicProvider(MusicProvider):
         params: dict[str, Any] | None = None,
         *,
         timeout: float = 15.0,
-    ) -> dict[str, Any]:
+        as_json: bool = True,
+    ) -> Any:
         """Call the Subsonic layer built into lxserver (``/rest/<endpoint>``).
 
         Subsonic auth here is ``t = md5(password + salt)`` with ``s = salt``.
         The salt is random per request so the plaintext password never reaches
         a URL, and logs only ever show the token.
+
+        ``as_json=False`` is used for binary endpoints (getCoverArt): the raw
+        body is returned instead of trying to parse it as a JSON envelope.
 
         Note: on auth failure the server still answers HTTP 200 with
         ``status == "failed"`` and ``error.code = 40``, so the status must be
@@ -1646,7 +2062,10 @@ class LxMusicProvider(MusicProvider):
             params=query,
             use_auth=False,
             timeout=timeout,
+            as_json=as_json,
         )
+        if not as_json:
+            return result
         payload = result.get("subsonic-response") if isinstance(result, dict) else None
         if not isinstance(payload, dict):
             raise RuntimeError(
@@ -1713,11 +2132,66 @@ class LxMusicProvider(MusicProvider):
         elif album_id and not album_id.startswith("alb_"):
             item["albumId"] = album_id
         cover = song.get("coverArt")
-        # In responses such as getAlbumList2 coverArt is an internal id rather
-        # than a URL, and only http(s) links can be handed to MA as artwork.
         if isinstance(cover, str) and cover.startswith(("http://", "https://")):
+            # Already a usable image URL, hand it straight to MA.
             item["img"] = cover
+        elif isinstance(cover, str) and cover:
+            # getDailySongs / getAlbumList2 return coverArt as an internal id
+            # (e.g. ``tx_003sqG8v3tp7is``) rather than a URL. Remember it so
+            # _resolve_subsonic_covers can build a real getCoverArt URL after
+            # the batch is collected; otherwise these fallback rows would show
+            # up with no artwork at all.
+            item["_cover_id"] = cover
         return item
+
+    async def _resolve_subsonic_covers(
+        self, rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Fill ``img`` on Subsonic-derived rows that only carry a coverArt id.
+
+        Subsonic's getCoverArt endpoint serves the actual image bytes, so a URL
+        pointing at it is a workable artwork source for MA. It is proxied
+        through MA's imageproxy (see _make_cover_image) to avoid mixed-content
+        blocking in the https web UI.
+
+        A row that already has an ``img`` or that fails to resolve is left as
+        is; a missing cover must never break the recommendation slot.
+        """
+        for row in rows:
+            if not isinstance(row, dict) or row.get("img"):
+                continue
+            cover_id = row.pop("_cover_id", None)
+            if not isinstance(cover_id, str) or not cover_id:
+                continue
+            try:
+                row["img"] = self._subsonic_cover_url(cover_id)
+            except Exception as err:  # noqa: BLE001
+                LOGGER.debug(
+                    "lxmusic: subsonic cover url failed for %s: %s", cover_id, err
+                )
+        return rows
+
+    def _subsonic_cover_url(self, cover_id: str) -> str:
+        """Build an authenticated Subsonic getCoverArt URL for a coverArt id.
+
+        Subsonic auth there is stateless (``t = md5(password + salt)`` for any
+        salt the client picks), so the token is self-contained in the query and
+        the URL works without the ``x-user-token`` header. The image itself is
+        fetched by MA's imageproxy (see _make_cover_image), not the browser.
+        """
+        salt = secrets.token_hex(SUBSONIC_SALT_BYTES)
+        token = hashlib.md5(f"{self._password}{salt}".encode()).hexdigest()
+        query = urlencode(
+            {
+                "u": self._username,
+                "t": token,
+                "s": salt,
+                "v": SUBSONIC_VERSION,
+                "c": SUBSONIC_CLIENT,
+                "id": cover_id,
+            }
+        )
+        return f"{self._server_url}{SUBSONIC_PATH_DEFAULT}/getCoverArt.view?{query}"
 
     async def _reco_cache_get(self, key: str) -> Any:
         """Read the recommendation cache; cache errors count as a miss."""
@@ -1744,6 +2218,47 @@ class LxMusicProvider(MusicProvider):
         except Exception as err:  # noqa: BLE001
             LOGGER.debug("lxmusic: recommendation cache write failed %s: %s", key, err)
 
+    async def _meta_cache_get(self, item_id: str) -> dict[str, Any] | None:
+        """Recall persisted item metadata; cache errors count as a miss.
+
+        release_date is serialized by the cache as an ISO string, so it is
+        parsed back into a datetime here.
+        """
+        try:
+            data = await self.mass.cache.get(
+                key=f"meta:{item_id}",
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_METADATA,
+                default=None,
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("lxmusic: metadata cache read failed %s: %s", item_id, err)
+            return None
+        if not isinstance(data, dict):
+            return None
+        rd = data.get("release_date")
+        if isinstance(rd, str):
+            parsed = self._album_publish_date({"publishTime": rd})
+            data["release_date"] = parsed
+        return data
+
+    async def _meta_cache_set(self, item_id: str, entry: dict[str, Any]) -> None:
+        """Persist item metadata so its real id survives an MA restart."""
+        payload = {k: v for k, v in entry.items() if v is not None}
+        rd = payload.get("release_date")
+        if isinstance(rd, datetime.datetime):
+            payload["release_date"] = rd.date().isoformat()
+        try:
+            await self.mass.cache.set(
+                key=f"meta:{item_id}",
+                data=payload,
+                expiration=_METADATA_CACHE_TTL,
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_METADATA,
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("lxmusic: metadata cache write failed %s: %s", item_id, err)
+
     async def _reco_fetch(
         self, key: str, ttl: int, loader: Any
     ) -> list[dict[str, Any]]:
@@ -1757,6 +2272,11 @@ class LxMusicProvider(MusicProvider):
         if isinstance(cached, list) and cached:
             rows = [x for x in cached if isinstance(x, dict)]
             if rows:
+                # Rows cached by older builds (or by a Subsonic fallback during
+                # an lxserver restart) may be missing their cover URL. Fill any
+                # that only carry a coverArt id, without re-running the loader,
+                # so a stale cached row can heal once the server is reachable.
+                await self._resolve_subsonic_covers(rows)
                 return rows
         items = await loader()
         if items:
@@ -1975,7 +2495,7 @@ class LxMusicProvider(MusicProvider):
         except Exception as err:  # noqa: BLE001
             LOGGER.debug("lxmusic: getDailySongs failed: %s", err)
             return []
-        return [
+        rows = [
             lx
             for lx in (
                 self._subsonic_song_to_lx(s)
@@ -1983,6 +2503,7 @@ class LxMusicProvider(MusicProvider):
             )
             if lx
         ]
+        return await self._resolve_subsonic_covers(rows)
 
     @staticmethod
     def _row_song_key(row: dict[str, Any]) -> str:
@@ -2406,10 +2927,16 @@ class LxMusicProvider(MusicProvider):
 
     async def _resolve_board_id(self, source: str, keyword: str) -> str | None:
         """Fuzzy-match a board name to its bangid on one platform."""
-        cache: dict[str, str | None] = self._board_id_cache
+        cache = self._board_id_cache
         key = f"{source}:{keyword}"
+        now = time.time()
         if key in cache:
-            return cache[key]
+            cached_bangid, resolved_at = cache[key]
+            # A resolved id is trusted for the process lifetime, but a failed
+            # (None) lookup is re-tried after a short cooldown so a momentary
+            # server restart does not pin the board to "missing" forever.
+            if cached_bangid or now - resolved_at < _BOARD_ID_NEGATIVE_TTL:
+                return cached_bangid
         bangid: str | None = None
         try:
             data = await self._request(
@@ -2439,7 +2966,10 @@ class LxMusicProvider(MusicProvider):
                     bangid = best[1]
         except Exception as err:  # noqa: BLE001
             LOGGER.debug("lxmusic: board lookup failed %s/%s: %s", source, keyword, err)
-        cache[key] = bangid
+            # Do not remember a failed lookup: the next call should retry as
+            # soon as the server is back, rather than poisoning the cache.
+            return None
+        cache[key] = (bangid, now)
         return bangid
 
     async def _board_rows(self, source: str, bangid: str) -> list[dict[str, Any]]:
@@ -2489,7 +3019,9 @@ class LxMusicProvider(MusicProvider):
                     rows.append(lx)
             if len(rows) >= 100:
                 break
-        return rows[:100]
+        rows = rows[:100]
+        return await self._resolve_subsonic_covers(rows)
+
     async def get_stream_details(
         self, item_id: str, media_type: MediaType = MediaType.TRACK
     ) -> StreamDetails | None:
@@ -3403,6 +3935,30 @@ class LxMusicProvider(MusicProvider):
         source = info["source"]
         name = info["name"]
         real_id = info.get("real_id")
+        # Cold in-memory cache (direct artist link after an MA restart): recover
+        # the real id / display name persisted earlier, or resolve the real id
+        # from the display name via a singer search (the link only has a hash).
+        if (not real_id or not name) and self.mass:
+            persisted = await self._meta_cache_get(prov_artist_id)
+            if persisted:
+                if persisted.get("name") and self._looks_like_id(name):
+                    name = persisted["name"]
+                real_id = real_id or persisted.get("real_id")
+            if not real_id and name and not self._looks_like_id(name) and source in self._search_sources:
+                pic, found_id = await self._lookup_artist_pic(source, name)
+                real_id = found_id
+                entries = self._artist_cache.setdefault(prov_artist_id, {})
+                entries.setdefault("source", source)
+                entries["name"] = name
+                if real_id:
+                    entries["real_id"] = real_id
+                if pic:
+                    entries["image_url"] = pic
+            if real_id and self.mass:
+                await self._meta_cache_set(
+                    prov_artist_id,
+                    {"name": name, "real_id": real_id, "image_url": info.get("image_url")},
+                )
         albums: list[Album] = []
         if real_id:
             try:
@@ -3419,7 +3975,15 @@ class LxMusicProvider(MusicProvider):
                         or item.get("album")
                         or "Unknown Album"
                     )
-                    albums.append(self._register_album(source, aname, aid_real))
+                    albums.append(
+                        self._register_album(
+                            source,
+                            aname,
+                            aid_real,
+                            image_url=self._album_cover_of(item),
+                            release_date=self._album_publish_date(item),
+                        )
+                    )
             except Exception as err:  # noqa: BLE001
                 LOGGER.debug("artistAlbums failed %s: %s", prov_artist_id, err)
         if not albums:
@@ -3434,7 +3998,15 @@ class LxMusicProvider(MusicProvider):
                     if not aname or aname in seen_albums:
                         continue
                     seen_albums.add(aname)
-                    albums.append(self._register_album(src, aname, self._album_id(item)))
+                    albums.append(
+                        self._register_album(
+                            src,
+                            aname,
+                            self._album_id(item),
+                            image_url=self._album_cover_of(item),
+                            release_date=self._album_publish_date(item),
+                        )
+                    )
                 if len(albums) >= 20:
                     break
         return albums
@@ -3511,6 +4083,43 @@ class LxMusicProvider(MusicProvider):
         return None
 
     @staticmethod
+    def _album_cover_of(item: dict[str, Any]) -> str | None:
+        """Pull an album cover URL out of a raw lxserver item.
+
+        Song results and artistAlbums rows carry the cover in ``img``; albumSongs
+        also exposes it as ``picUrl``. Accept the common spellings so one helper
+        serves every caller.
+        """
+        for key in ("img", "picUrl", "pic", "albumPic", "albumCover", "cover", "image"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    @staticmethod
+    def _album_publish_date(item: dict[str, Any]) -> datetime.datetime | None:
+        """Parse an album release date from a raw lxserver item.
+
+        artistAlbums / albumSongs rows carry ``publishTime`` as ``YYYY-MM-DD``
+        (some sources also ``YYYY-MM`` or ``YYYY``); song search rows carry none.
+        Returns a naive datetime suitable for ``metadata.release_date``.
+        """
+        for key in ("publishTime", "publish_time", "releaseTime", "releaseDate"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            text = value.strip()
+            for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m", "%Y/%m", "%Y"):
+                try:
+                    return datetime.datetime.strptime(text, fmt)
+                except ValueError:
+                    continue
+            m = re.match(r"(\d{4})", text)
+            if m:
+                return datetime.datetime(int(m.group(1)), 1, 1)
+        return None
+
+    @staticmethod
     def _singer_info(item: dict[str, Any]) -> tuple[list[str], str | None]:
         """Extract artist names and the real artist id.
 
@@ -3542,8 +4151,32 @@ class LxMusicProvider(MusicProvider):
                 real_id = str(rid)
         return names, real_id
 
-    def _make_artist(self, source: str, name: str, item_id: str | None = None) -> Artist:
+    @staticmethod
+    def _artist_pic_of(item: dict[str, Any]) -> str | None:
+        """Pull a portrait URL out of a singer-search hit or artistDetail dict."""
+        for key in ("picUrl", "avatar", "pic", "img", "cover", "image"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _make_artist(
+        self,
+        source: str,
+        name: str,
+        item_id: str | None = None,
+        image_url: str | None = None,
+        description: str | None = None,
+    ) -> Artist:
         aid = item_id or f"{source}:{hashlib.md5(name.encode()).hexdigest()[:12]}"
+        images: list[MediaItemImage] = []
+        image = _make_cover_image(image_url, self.instance_id)
+        if image is not None:
+            images.append(image)
+        metadata = MediaItemMetadata(
+            description=description or None,
+            images=images or None,
+        )
         return Artist(
             item_id=aid,
             provider=self.instance_id,
@@ -3555,12 +4188,29 @@ class LxMusicProvider(MusicProvider):
                     provider_instance=self.instance_id,
                 )
             },
+            metadata=metadata,
         )
 
     def _make_album(
-        self, source: str, album_id: str, name: str, item_id: str | None = None
+        self,
+        source: str,
+        album_id: str,
+        name: str,
+        item_id: str | None = None,
+        image_url: str | None = None,
+        description: str | None = None,
+        release_date: datetime.datetime | None = None,
     ) -> Album:
         aid = item_id or f"{source}:{album_id}"
+        images: list[MediaItemImage] = []
+        image = _make_cover_image(image_url, self.instance_id, force_square=True)
+        if image is not None:
+            images.append(image)
+        metadata = MediaItemMetadata(
+            description=description or None,
+            images=images or None,
+            release_date=release_date,
+        )
         return Album(
             item_id=aid,
             provider=self.instance_id,
@@ -3572,6 +4222,8 @@ class LxMusicProvider(MusicProvider):
                     provider_instance=self.instance_id,
                 )
             },
+            metadata=metadata,
+            year=release_date.year if release_date else None,
         )
 
     # ------------------------------------------------------------------ #
@@ -3580,27 +4232,105 @@ class LxMusicProvider(MusicProvider):
     def _artist_item_id(self, source: str, name: str) -> str:
         return f"{source}:{hashlib.md5(name.encode()).hexdigest()[:12]}"
 
+    @staticmethod
+    def _looks_like_id(value: str | None) -> bool:
+        """True if an item-id part is a raw platform id rather than a display name.
+
+        Album ids are numeric; artist item ids use a 12-char md5 hash. A name
+        that matches either is really just the id kept after a cold split, so a
+        persisted display name should be preferred over it.
+        """
+        if not value:
+            return True
+        return bool(re.fullmatch(r"\d+", value) or re.fullmatch(r"[0-9a-f]{12}", value))
+
     def _register_artist(
-        self, source: str, name: str, real_id: str | None = None
+        self,
+        source: str,
+        name: str,
+        real_id: str | None = None,
+        image_url: str | None = None,
+        description: str | None = None,
     ) -> Artist:
         aid = self._artist_item_id(source, name)
+        # Merge with any entry from the song pass so a real id / portrait found
+        # by either path is kept rather than overwritten with None.
+        existing = self._artist_cache.get(aid) or {}
         self._artist_cache[aid] = {
             "source": source,
             "name": name,
-            "real_id": real_id,
+            "real_id": real_id or existing.get("real_id"),
+            "image_url": image_url or existing.get("image_url"),
+            "description": description or existing.get("description"),
         }
-        return self._make_artist(source, name, aid)
+        entry = self._artist_cache[aid]
+        # Persist the resolved real id + portrait so a cold-open link (only the
+        # hash id) can still resolve albums/tracks after an MA restart.
+        if real_id and getattr(self, "mass", None):
+            self.mass.create_task(
+                self._meta_cache_set(
+                    aid,
+                    {
+                        "name": name,
+                        "real_id": entry.get("real_id"),
+                        "image_url": entry.get("image_url"),
+                        "description": entry.get("description"),
+                    },
+                )
+            )
+        return self._make_artist(
+            source,
+            name,
+            aid,
+            image_url=entry.get("image_url"),
+            description=entry.get("description"),
+        )
 
     def _register_album(
-        self, source: str, name: str, real_id: str | None = None
+        self,
+        source: str,
+        name: str,
+        real_id: str | None = None,
+        image_url: str | None = None,
+        description: str | None = None,
+        release_date: datetime.datetime | None = None,
     ) -> Album:
         aid = f"{source}:{real_id}" if real_id else self._artist_item_id(source, name)
+        existing = self._album_cache.get(aid) or {}
         self._album_cache[aid] = {
             "source": source,
             "name": name,
-            "real_id": real_id,
+            "real_id": real_id or existing.get("real_id"),
+            "image_url": image_url or existing.get("image_url"),
+            "description": description or existing.get("description"),
+            "release_date": release_date or existing.get("release_date"),
         }
-        return self._make_album(source, real_id or name, name, aid)
+        entry = self._album_cache[aid]
+        # Persist resolved album metadata so a cold-open link (source:realId)
+        # still shows cover/date after an MA restart. Fire-and-forget to keep
+        # the search path fast.
+        if real_id and getattr(self, "mass", None):
+            self.mass.create_task(
+                self._meta_cache_set(
+                    aid,
+                    {
+                        "name": name,
+                        "real_id": entry.get("real_id"),
+                        "image_url": entry.get("image_url"),
+                        "description": entry.get("description"),
+                        "release_date": entry.get("release_date"),
+                    },
+                )
+            )
+        return self._make_album(
+            source,
+            entry.get("real_id") or name,
+            name,
+            aid,
+            image_url=entry.get("image_url"),
+            description=entry.get("description"),
+            release_date=entry.get("release_date"),
+        )
 
     async def _fetch_paged(
         self, path: str, params: dict[str, Any], max_items: int = 50
@@ -4652,10 +5382,20 @@ class LxMusicProvider(MusicProvider):
             artist_aid,
             {"source": source, "name": artist_name, "real_id": artist_real_id},
         )
-        self._album_cache.setdefault(
-            album_aid,
-            {"source": source, "name": album_name, "real_id": album_real_id},
-        )
+        # Song results carry the album cover (in ``img``); keep it so the album
+        # cache can hand a cover back to get_album() without another lookup.
+        album_existing = self._album_cache.get(album_aid)
+        if album_existing is None:
+            self._album_cache[album_aid] = {
+                "source": source,
+                "name": album_name,
+                "real_id": album_real_id,
+                "image_url": self._album_cover_of(item),
+            }
+        elif not album_existing.get("image_url"):
+            cover = self._album_cover_of(item)
+            if cover:
+                album_existing["image_url"] = cover
 
         track = Track(
             item_id=f"{source}:{song_id}",

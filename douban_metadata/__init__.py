@@ -504,8 +504,11 @@ class DoubanMetadataProvider(MetadataProvider):
                     artist.metadata.description = metadata.description
                     if artist.provider == "library":
                         await self.mass.music.artists.update_item_in_library(artist.item_id, artist)
-                    else:
+                    elif hasattr(self.mass.metadata, "save_item_metadata"):
+                        # MA <=2.10.x 兼容：持久化非库内艺术家元数据
                         await self.mass.metadata.save_item_metadata(artist)
+                    # MA 2.11.x：save_item_metadata 已移除，非库内艺术家由 core 直接消费
+                    # get_artist_metadata 的返回值，无需插件落库
                 except Exception:
                     self.logger.exception("[豆瓣元数据] 艺术家简介写入失败: %s", name)
 
@@ -607,8 +610,11 @@ class DoubanMetadataProvider(MetadataProvider):
                     album.metadata.description = metadata.description
                     if album.provider == "library":
                         await self.mass.music.albums.update_item_in_library(album.item_id, album)
-                    else:
+                    elif hasattr(self.mass.metadata, "save_item_metadata"):
+                        # MA <=2.10.x 兼容：持久化非库内专辑元数据
                         await self.mass.metadata.save_item_metadata(album)
+                    # MA 2.11.x：save_item_metadata 已移除，非库内专辑由 core 直接消费
+                    # get_album_metadata 的返回值，无需插件落库
                 except Exception:
                     self.logger.exception("[豆瓣元数据] 专辑简介写入失败: %s", album_name)
 
