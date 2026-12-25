@@ -2,6 +2,11 @@
 
 ### 适合国人使用 Music Assistant 最强插件，支持歌手（简介）、专辑、图片、歌词自动补全 
 
+##### 2026.12.25 适配 Music Assistant 2.11 新版插件加载方式（2.11.2 实测通过）
+- 普通插件改用官方 `--dev-providers-dir` + `PYTHONDEVMODE=1` 加载，不再把插件目录挂载到 `site-packages`
+- `musicbrainz` 魔改版仍保留单独挂载覆盖内置版（dev 模式/社区目录不允许覆盖服务器自带同名 provider）
+- 更新下方 docker compose 安装示例；新增插件时需将目录挂载到 `/providers/<domain>`，且目录名与 `manifest.json` 的 `domain` 一致
+
 ##### 2026.10.18 洛雪服务端音乐源更新 v1.4.0
 - 插件界面中英文自动切换（新增 strings.json 与 zh_CN/zh_TW 翻译）
 - 修复浏览页排行榜、广场歌单、红心同步开关无法关闭的问题
@@ -53,9 +58,12 @@ main/
 
 ### 📚使用教程
 
+> 适用于 Music Assistant **2.11+**（已在 2.11.2 实测）。
+> 先将各插件目录放到 `./providers/插件目录名`（目录名需与插件 `manifest.json` 里的 `domain` 一致），再使用下面的 compose 启动。
+
 docker compose 版安装（推荐）
 
-```
+```yaml
 services:
   music-assistant-server:
     image: ghcr.nju.edu.cn/music-assistant/server:latest # 南京大学源可替换为beta版本以获取最新测试版
@@ -63,26 +71,35 @@ services:
     restart: unless-stopped
     # 网络模式必须设置为host，Music Assistant才能正常工作
     network_mode: host
+    # MA 2.11 本地插件使用官方 dev 模式加载
+    command:
+      - --dev-providers-dir
+      - /providers
     volumes:
-      - ./providers/netease_metadata:/app/venv/lib/python3.14/site-packages/music_assistant/providers/netease_metadata  # 网易元数据
+      - ./providers/netease_metadata:/providers/netease_metadata:ro  # 网易元数据
+      - ./providers/netease_lyrics:/providers/netease_lyrics:ro  # netease_lyrics
+      - ./providers/gd_studio_music:/providers/gd_studio_music:ro  # GD_Studio_music
+      - ./providers/douban_metadata:/providers/douban_metadata:ro  # 豆瓣元数据
+      - ./providers/amcfy_music:/providers/amcfy_music:ro  # 箭头音乐APP桥接器
+      - ./providers/lxmusic:/providers/lxmusic:ro  # 洛雪服务端音乐源
+      # musicbrainz 是魔改的官方内置 provider，dev 模式不允许同名覆盖，保留挂载覆盖内置版
       - ./providers/musicbrainz:/app/venv/lib/python3.14/site-packages/music_assistant/providers/musicbrainz  # musicbrainz魔改版
-      - ./providers/netease_lyrics:/app/venv/lib/python3.14/site-packages/music_assistant/providers/netease_lyrics  # netease_lyrics
-      - ./providers/gd_studio_music:/app/venv/lib/python3.14/site-packages/music_assistant/providers/gd_studio_music # GD_Studio_music
-      - ./providers/douban_metadata:/app/venv/lib/python3.14/site-packages/music_assistant/providers/douban_metadata # 豆瓣元数据
-      - ./providers/amcfy_music:/app/venv/lib/python3.14/site-packages/music_assistant/providers/amcfy_music  #箭头音乐APP桥接器
-      - ./providers/lxmusic:/app/venv/lib/python3.14/site-packages/music_assistant/providers/lxmusic  #洛雪服务端音乐源
-      - ./data:/data #数据持久化
-      - /你的音乐存放目录:/music  #挂载本地音乐目录
+      - ./data:/data # 数据持久化
+      - /你的音乐存放目录:/music  # 挂载本地音乐目录
     cap_add:
       - SYS_ADMIN
       - DAC_READ_SEARCH
     security_opt:
       - apparmor:unconfined
     environment:
+      # --dev-providers-dir 只在 Python dev 模式下生效
+      - PYTHONDEVMODE=1
       # 日志级别配置，默认值为info，可选值：critical、error、warning、info、debug
       - LOG_LEVEL=info
       - TZ=Asia/Shanghai
 ```
+
+> 如果仍在使用 Music Assistant 2.10.x 或更早版本，请继续使用旧版挂载方式：将每个插件目录挂载到 `/app/venv/lib/python3.14/site-packages/music_assistant/providers/<插件目录名>`（不需要 `command` 和 `PYTHONDEVMODE`）。
 
 
 home-assistant 加载项使用教程
